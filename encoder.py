@@ -12,6 +12,11 @@ import shutil
 
 
 DEBUG = False
+PRIVATE_FILE_MODE = 0o600
+
+# Key generation helpers and child processes must not create group/world-readable
+# private material, regardless of the caller's shell umask.
+os.umask(0o077)
 
 HOSTNAMES = list(
     map(lambda x: x.encode(), os.environ.get("HOSTNAMES", "servername").split(","))
@@ -60,6 +65,24 @@ def write_pem(filename, label, data):
     data = der_to_pem(data, label)
     with open(filename, "wb") as f:
         f.write(data)
+    if label == b"PRIVATE KEY":
+        restrict_private_file(filename)
+
+
+def restrict_private_file(filename):
+    os.chmod(filename, PRIVATE_FILE_MODE)
+
+
+def read_private_file(filename):
+    restrict_private_file(filename)
+    with open(filename, "rb") as f:
+        return f.read()
+
+
+def copy_artifact(source, destination):
+    shutil.copyfile(source, destination)
+    if destination.endswith((".key", ".key.bin")):
+        restrict_private_file(destination)
 
 
 def der_to_pem(data, label=b"CERTIFICATE"):
@@ -158,8 +181,7 @@ def get_csidh_keys(alg):
     )
     with open("csidhutil/publickey.bin", "rb") as f:
         pk = f.read()
-    with open("csidhutil/secretkey.bin", "rb") as f:
-        sk = f.read()
+    sk = read_private_file("csidhutil/secretkey.bin")
     return (pk, sk)
 
 
@@ -173,8 +195,7 @@ def get_kem_keys(*, feature="oqs"):
     )
     with open("kemutil/publickey.bin", "rb") as f:
         pk = f.read()
-    with open("kemutil/secretkey.bin", "rb") as f:
-        sk = f.read()
+    sk = read_private_file("kemutil/secretkey.bin")
     return (pk, sk)
 
 
@@ -183,13 +204,11 @@ def get_sig_keys(alg):
     if alg.lower().startswith("xmss"):
         with open("xmss-rs/publickey.bin", "rb") as f:
             pk = f.read()
-        with open("xmss-rs/secretkey.bin", "rb") as f:
-            sk = f.read()
+        sk = read_private_file("xmss-rs/secretkey.bin")
     else:
         with open("signutil/publickey.bin", "rb") as f:
             pk = f.read()
-        with open("signutil/secretkey.bin", "rb") as f:
-            sk = f.read()
+        sk = read_private_file("signutil/secretkey.bin")
     return (pk, sk)
 
 
@@ -313,12 +332,12 @@ def write_tbs_certificate(
     now = datetime.utcnow()
     encoder.enter(asn1.Numbers.Sequence)  # Validity
     encoder.write(print_date(now), asn1.Numbers.UTCTime)
-    encoder.write(print_date(now + timedelta(days=9000)), asn1.Numbers.UTCTime)
+    encoder.write(print_date(now + timedelta(days=8000)), asn1.Numbers.UTCTime)
     encoder.leave()  # Validity
 
     # Subject
     encoder.enter(asn1.Numbers.Sequence)  # Name
-    if is_ca or client_auth:
+    if subject:
         encoder.enter(asn1.Numbers.Set)  # Set of attributes
         encoder.enter(asn1.Numbers.Sequence)
         encoder.write("2.5.4.3", asn1.Numbers.ObjectIdentifier)  # commonName
@@ -359,7 +378,7 @@ def write_tbs_certificate(
     if not is_ca:
         encoder.enter(asn1.Numbers.Sequence)  # Extension 2
         encoder.write("2.5.29.37", asn1.Numbers.ObjectIdentifier)
-        encoder.write(False, asn1.Numbers.Boolean)  # Critical
+        # critical=FALSE is DEFAULT — omit per DER rules
         extvalue = asn1.Encoder()
         extvalue.start()
         extvalue.enter(asn1.Numbers.Sequence)  # Key Usages
@@ -381,7 +400,8 @@ def write_tbs_certificate(
     extvalue = asn1.Encoder()
     extvalue.start()
     extvalue.enter(asn1.Numbers.Sequence)  # Constraints
-    extvalue.write(is_ca, asn1.Numbers.Boolean)  # cA = True
+    if is_ca:  # cA=FALSE is DEFAULT — omit; only write when True
+        extvalue.write(True, asn1.Numbers.Boolean)  # cA = True
     if is_ca:
         extvalue.write(pathlen, asn1.Numbers.Integer)  # Max path length
     extvalue.leave()  # Constraints
@@ -415,8 +435,10 @@ def generate(
     write_pem(f"{filename}.key", b"PRIVATE KEY", private_key_der(pk_algorithm, sk))
     with open(f"{filename}.pub.bin", "wb") as publickeyfile:
         publickeyfile.write(pk)
-    with open(f"{filename}.key.bin", "wb") as secretkeyfile:
+    secret_key_filename = f"{filename}.key.bin"
+    with open(secret_key_filename, "wb") as secretkeyfile:
         secretkeyfile.write(sk)
+    restrict_private_file(secret_key_filename)
 
     set_up_sign_algorithm(sig_algorithm)
 
@@ -464,19 +486,19 @@ def generate(
 
 
 def get_classic_certs():
-    shutil.copyfile("x25519/x25519.pub", "kem.pub")
-    shutil.copyfile("x25519/x25519.crt", "kem.crt")
-    shutil.copyfile("x25519/x25519.chain.crt", "kem.chain.crt")
-    shutil.copyfile("x25519/x25519.key", "kem.key")
-    shutil.copyfile("rsas-int/pki/ca.crt", "signing-int.crt")
-    shutil.copyfile("rsas-int/pki/ca.crt", "kem-int.crt")
-    shutil.copyfile("rsas-root/pki/ca.crt", "signing-ca.crt")
-    shutil.copyfile("rsas-root/pki/ca.crt", "kem-ca.crt")
-    shutil.copyfile("rsas-int/pki/issued/servername.crt", "signing.crt")
-    shutil.copyfile("rsas-int/pki/private/servername.key", "signing.key")
-    shutil.copyfile("rsas-int/pki/ca.crt", "client-ca.crt")
-    shutil.copyfile("rsas-int/pki/private/client.key", "client.key")
-    shutil.copyfile("rsas-int/pki/issued/client.crt", "client.crt")
+    copy_artifact("x25519/x25519.pub", "kem.pub")
+    copy_artifact("x25519/x25519.crt", "kem.crt")
+    copy_artifact("x25519/x25519.chain.crt", "kem.chain.crt")
+    copy_artifact("x25519/x25519.key", "kem.key")
+    copy_artifact("rsas-int/pki/ca.crt", "signing-int.crt")
+    copy_artifact("rsas-int/pki/ca.crt", "kem-int.crt")
+    copy_artifact("rsas-root/pki/ca.crt", "signing-ca.crt")
+    copy_artifact("rsas-root/pki/ca.crt", "kem-ca.crt")
+    copy_artifact("rsas-int/pki/issued/servername.crt", "signing.crt")
+    copy_artifact("rsas-int/pki/private/servername.key", "signing.key")
+    copy_artifact("rsas-int/pki/ca.crt", "client-ca.crt")
+    copy_artifact("rsas-int/pki/private/client.key", "client.key")
+    copy_artifact("rsas-int/pki/issued/client.crt", "client.crt")
     with open("signing.chain.crt", "wb") as f:
         with open("signing.crt", "rb") as r:
             f.write(r.read())
@@ -564,27 +586,28 @@ if __name__ == "__main__":
             crt_base = "csidh"
             alg_type = "nike"
 
-        # KEM certs
+        # Corporate root and server certificate hierarchy
         generate(
             root_sign_algorithm,
             root_sign_algorithm,
-            f"{crt_base}-ca",
-            f"../{crt_base}-ca.key.bin",
+            "corp-root",
+            "../corp-root.key.bin",
             type="sign",
             ca=True,
-            issuer="ThomCert CA",
-            subject="ThomCert CA",
+            pathlen=1,
+            issuer="Corporate Root CA",
+            subject="Corporate Root CA",
         )
         generate(
             intermediate_sign_algorithm,
             root_sign_algorithm,
             f"{crt_base}-int",
-            f"../{crt_base}-ca.key.bin",
+            "../corp-root.key.bin",
             type="sign",
             ca=True,
-            pathlen=1,
-            issuer="ThomCert CA",
-            subject="ThomCert Int CA",
+            pathlen=0,
+            issuer="Corporate Root CA",
+            subject="VPN Server Issuing CA",
         )
         print(f"Generating {crt_base} cert for {leaf_auth_algorithm}")
         generate(
@@ -593,9 +616,12 @@ if __name__ == "__main__":
             f"{crt_base}",
             f"../{crt_base}-int.key.bin",
             type=alg_type,
-            issuer="ThomCert Int CA",
+            issuer="VPN Server Issuing CA",
+            subject="servername",
         )
 
+        for suffix in (".crt", ".crt.bin", ".key", ".key.bin", ".pub", ".pub.bin"):
+            copy_artifact(f"corp-root{suffix}", f"{crt_base}-ca{suffix}")
         with open(f"{crt_base}.chain.crt", "wb") as file_:
             with open(f"{crt_base}.crt", "rb") as r:
                 file_.write(r.read())
@@ -609,27 +635,60 @@ if __name__ == "__main__":
         client_sigalg = client_sigalg.lower()
         assert is_sigalg(client_sigalg), client_sigalg
 
-        generate(
-            client_sigalg,
-            client_sigalg,
-            "client-ca",
-            "../client-ca.key.bin",
-            type="sign",
-            ca=True,
-            subject="ThomCert Client CA",
-            issuer="ThomCert Client CA",
-        )
-        generate(
-            client_alg,
-            client_sigalg,
-            "client",
-            "../client-ca.key.bin",
-            type=("sign" if is_sigalg(client_alg) else "kem" if is_kem(client_alg) else "nike"),
-            ca=False,
-            issuer="ThomCert Client CA",
-            subject="client",
-            client_auth=True,
-        )
+        if is_sigalg(leaf_auth_algorithm):
+            generate(
+                client_sigalg,
+                client_sigalg,
+                "client-ca",
+                "../client-ca.key.bin",
+                type="sign",
+                ca=True,
+                subject="ThomCert Client CA",
+                issuer="ThomCert Client CA",
+            )
+            generate(
+                client_alg,
+                client_sigalg,
+                "client",
+                "../client-ca.key.bin",
+                type=("sign" if is_sigalg(client_alg) else "kem" if is_kem(client_alg) else "nike"),
+                ca=False,
+                issuer="ThomCert Client CA",
+                subject="client",
+                client_auth=True,
+            )
+        else:
+            generate(
+                client_sigalg,
+                root_sign_algorithm,
+                "client-int",
+                "../corp-root.key.bin",
+                type="sign",
+                ca=True,
+                pathlen=0,
+                subject="VPN Client Issuing CA",
+                issuer="Corporate Root CA",
+            )
+            generate(
+                client_alg,
+                client_sigalg,
+                "client-leaf",
+                "../client-int.key.bin",
+                type=("sign" if is_sigalg(client_alg) else "kem" if is_kem(client_alg) else "nike"),
+                ca=False,
+                issuer="VPN Client Issuing CA",
+                subject="client",
+                client_auth=True,
+            )
+            for suffix in (".crt", ".crt.bin", ".key", ".key.bin", ".pub", ".pub.bin"):
+                copy_artifact(f"corp-root{suffix}", f"client-ca{suffix}")
+            for suffix in (".crt.bin", ".key", ".key.bin", ".pub", ".pub.bin"):
+                copy_artifact(f"client-leaf{suffix}", f"client{suffix}")
+            with open("client.crt", "wb") as file_:
+                with open("client-leaf.crt", "rb") as r:
+                    file_.write(r.read())
+                with open("client-int.crt", "rb") as r:
+                    file_.write(r.read())
     else:
         print("No client auth necessary")
         print("client_alg:", client_alg)

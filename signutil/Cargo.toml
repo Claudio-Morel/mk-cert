@@ -13,3 +13,7 @@ git = "https://github.com/thomwiggers/liboqs-rust.git"
 branch = "dirty-thesis-benchmarks"
 default-features = false
 features = ["non_portable", "sigs"]
+
+[patch."https://github.com/thomwiggers/liboqs-rust.git"]
+oqs = { path = "../../oqs-rs/oqs" }
+oqs-sys = { path = "../../oqs-rs/oqs-sys" }

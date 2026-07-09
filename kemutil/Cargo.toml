@@ -22,3 +22,7 @@ optional = true
 git = "https://github.com/thomwiggers/csidh-rust.git"
 branch = "ctidh"
 optional = true
+
+[patch."https://github.com/thomwiggers/liboqs-rust.git"]
+oqs = { path = "../../oqs-rs/oqs" }
+oqs-sys = { path = "../../oqs-rs/oqs-sys" }
